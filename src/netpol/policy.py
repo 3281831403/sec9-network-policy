@@ -29,7 +29,7 @@ _PORT_NAME_CHARS = set(_LOWER + _DIGITS + "-")
 
 def _label_value(text):
     """Validate one label value, empty values included."""
-    if not isinstance(text, str) or len(text) > 64:
+    if not isinstance(text, str) or len(text) > 63:
         raise ValueError("label values hold up to sixty three characters")
     if text:
         if text[0] not in _ALNUM or text[-1] not in _ALNUM:
@@ -105,6 +105,8 @@ def parse_selector(selector):
             raise ValueError("unknown selector operator")
         values = raw.get("values")
         if operator in ("Exists", "DoesNotExist"):
+            if "values" in raw:
+                raise ValueError("Exists and DoesNotExist expressions carry no values")
             expressions.append({"key": raw["key"], "operator": operator})
             continue
         if not isinstance(values, (list, tuple)) or not 1 <= len(values) <= MAX_EXPRESSIONS:
@@ -137,7 +139,10 @@ def selector_matches(selector, labels):
             if key not in labels or labels[key] not in expression["values"]:
                 return False
         else:
-            if key not in labels or labels[key] in expression["values"]:
+            # NotIn is a value constraint: a missing key trivially satisfies
+            # it (the absence is not a violation); only a present key whose
+            # value sits in the forbidden set fails the selector.
+            if key in labels and labels[key] in expression["values"]:
                 return False
     return True
 
@@ -211,14 +216,16 @@ def port_matches(rule_port, connection):
     conn = _parse_conn(connection)
     if spec is None:
         return True
+    if spec["protocol"] != conn["protocol"]:
+        return False
     wanted = spec["port"]
     actual = conn["port"]
     if isinstance(wanted, str):
         return isinstance(actual, str) and actual == wanted
     if isinstance(actual, str):
         return False
-    upper = spec.get("endPort", wanted + 1)
-    return wanted <= actual < upper
+    upper = spec.get("endPort", wanted)
+    return wanted <= actual <= upper
 
 
 def _parse_peer(raw):
@@ -242,7 +249,9 @@ def _parse_rule(raw, direction):
         listed = raw[peer_key]
         if not isinstance(listed, (list, tuple)) or len(listed) > MAX_PEERS:
             raise ValueError("peers are a list of at most sixteen entries")
-        peers = [_parse_peer(entry) for entry in listed] or None
+        # An explicit empty list is a real "no sources/destinations" set and
+        # stays []; only an absent field leaves peers as None (all peers).
+        peers = [_parse_peer(entry) for entry in listed]
     ports = None
     if "ports" in raw:
         listed = raw["ports"]
@@ -263,7 +272,14 @@ def _parse_policy(doc):
     pod_selector = parse_selector(doc["podSelector"])
     declared = doc.get("policyTypes")
     if declared is None:
+        # The type is not written in the document: reverse-derive it from
+        # the rule sections. Ingress is always the base half; as soon as an
+        # egress rule appears, Egress is activated alongside it. Without this
+        # inference an egress-only policy would leave its egress half decorative.
         types = ["Ingress"]
+        egress_rules = doc.get("egress")
+        if isinstance(egress_rules, (list, tuple)) and egress_rules:
+            types.append("Egress")
     else:
         if not isinstance(declared, (list, tuple)) or not 1 <= len(declared) <= 2:
             raise ValueError("policyTypes is a list of one or two directions")
@@ -298,6 +314,8 @@ def parse_policies(docs):
     for doc in docs:
         policy = _parse_policy(doc)
         key = (policy["namespace"], policy["name"])
+        if key in seen:
+            raise ValueError("policies must not repeat a name within a namespace")
         seen.add(key)
         out.append(policy)
     return out
@@ -377,7 +395,8 @@ def evaluate_direction(policies, direction, pod, peer, port):
     conn = _parse_conn(port)
     selected = _select(policies, direction, local)
     if not selected:
-        return {"allowed": False, "isolated": False, "policy": None}
+        # Nothing isolates this container for the direction: default allow.
+        return {"allowed": True, "isolated": False, "policy": None}
     for index in selected:
         policy = policies[index]
         for rule in policy[direction.lower()]:
@@ -421,8 +440,8 @@ def advance_flow(session, stage):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
-        raise ValueError("flow stages advance one step at a time")
+    if target != current + 1:
+        raise ValueError("flow stages advance one level at a time; skipping or repeating a stage is rejected")
     state = copy.deepcopy(session)
     if stage == "parsed":
         state["policies"] = parse_policies(state["spec"]["policies"])
